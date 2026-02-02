@@ -1,108 +1,121 @@
-import os
-import random
-import shutil
+import os, shutil, random
+import cv2
 
-# ============================
-# USER SETTINGS (D: drive)
-# ============================
+# ======================
+# CONFIG
+# ======================
+BASE_DIR = r""
 
-# Original dataset folder (images + labels)
-SOURCE_DIR = r"D:\project\dataset"        
+SRC_IMG = os.path.join(BASE_DIR, "images")
+SRC_LBL = os.path.join(BASE_DIR, "labels")
 
-# Destination folder for split dataset
-DEST_DIR   = r"D:\project\dataset_split"  
+class_names = [
+    '2 Taka', '5 Taka', '10 Taka', '20 Taka',
+    '50 Taka', '100 Taka', '200 Taka', '500 Taka', '1000 Taka'
+]
 
-IMAGE_DIR = os.path.join(SOURCE_DIR, "images")
-LABEL_DIR = os.path.join(SOURCE_DIR, "labels")
+TRAIN_RATIO = 0.7
+VAL_RATIO = 0.15
+TEST_RATIO = 0.15
+MIN_TRAIN_IMAGES = 20  # কম হলে augmentation করবে
 
-# Class names (label ID অনুযায়ী)
-class_names = ['one taka', 'two taka', 'five taka', 'ten taka', 'twenty taka']
-
-# Split ratios
-TRAIN_RATIO = 0.85
-VAL_RATIO = 0.05
-TEST_RATIO = 0.10
-
-# ============================
-# CREATE OUTPUT FOLDERS
-# ============================
-os.makedirs(DEST_DIR, exist_ok=True)
+# ======================
+# CREATE FOLDERS
+# ======================
 for split in ["train", "val", "test"]:
-    os.makedirs(os.path.join(DEST_DIR, split, "images"), exist_ok=True)
-    os.makedirs(os.path.join(DEST_DIR, split, "labels"), exist_ok=True)
-    print(f"✅ Folder created: {os.path.join(DEST_DIR, split, 'images')}")
+    os.makedirs(os.path.join(BASE_DIR, split, "images"), exist_ok=True)
+    os.makedirs(os.path.join(BASE_DIR, split, "labels"), exist_ok=True)
 
-# ============================
-# READ & SHUFFLE IMAGES
-# ============================
-images = [f for f in os.listdir(IMAGE_DIR) if f.lower().endswith(('.jpg', '.png', '.jpeg'))]
-random.shuffle(images)
+# ======================
+# CLASS-WISE GROUPING
+# ======================
+class_images = {}
 
-total = len(images)
-train_end = int(total * TRAIN_RATIO)
-val_end = train_end + int(total * VAL_RATIO)
+for img in os.listdir(SRC_IMG):
+    if img.endswith((".jpg", ".png")):
+        cls = img.split("_")[0]   # ধরছি filename ঠিক আছে
+        class_images.setdefault(cls, []).append(img)
 
-train_images = images[:train_end]
-val_images = images[train_end:val_end]
-test_images = images[val_end:]
+# ======================
+# SAFE AUGMENTATION (BRIGHTNESS ONLY)
+# ======================
+def augment_image(img_path, save_dir, base_name):
+    img = cv2.imread(img_path)
+    if img is None:
+        return
 
-# ============================
-# COPY FILES FUNCTION
-# ============================
-def copy_files(image_list, split):
-    for img in image_list:
-        img_src = os.path.join(IMAGE_DIR, img)
-        label_name = os.path.splitext(img)[0] + ".txt"
-        lbl_src = os.path.join(LABEL_DIR, label_name)
+    bright = cv2.convertScaleAbs(img, alpha=1.2, beta=30)
+    cv2.imwrite(
+        os.path.join(save_dir, base_name + "_bright.jpg"),
+        bright
+    )
 
-        img_dst = os.path.join(DEST_DIR, split, "images", img)
-        lbl_dst = os.path.join(DEST_DIR, split, "labels", label_name)
+# ======================
+# SPLIT & COPY
+# ======================
+for cls, imgs in class_images.items():
+    random.shuffle(imgs)
+    n = len(imgs)
 
-        shutil.copy(img_src, img_dst)
+    n_train = int(n * TRAIN_RATIO)
+    n_val   = int(n * VAL_RATIO)
 
-        if os.path.exists(lbl_src):
-            shutil.copy(lbl_src, lbl_dst)
-        else:
-            print(f"⚠ Label missing for: {img}")
+    split_map = {
+        "train": imgs[:n_train],
+        "val": imgs[n_train:n_train + n_val],
+        "test": imgs[n_train + n_val:]
+    }
 
-# ============================
-# COPY DATA
-# ============================
-copy_files(train_images, "train")
-copy_files(val_images, "val")
-copy_files(test_images, "test")
+    # Copy original files
+    for split, files in split_map.items():
+        for f in files:
+            shutil.copy(
+                os.path.join(SRC_IMG, f),
+                os.path.join(BASE_DIR, split, "images", f)
+            )
 
-# ============================
-# CREATE data.yaml
-# ============================
-yaml_path = os.path.join(DEST_DIR, "data.yaml")
-yaml_content = f"""
-path: {os.path.abspath(DEST_DIR)}
+            lbl = f.replace(".jpg", ".txt").replace(".png", ".txt")
+            shutil.copy(
+                os.path.join(SRC_LBL, lbl),
+                os.path.join(BASE_DIR, split, "labels", lbl)
+            )
 
-train: train/images
-val: val/images
-test: test/images
+    # ======================
+    # AUGMENT RARE CLASSES
+    # ======================
+    if len(split_map["train"]) < MIN_TRAIN_IMAGES:
+        for f in split_map["train"]:
+            base_name = os.path.splitext(f)[0]
+
+            # augment image
+            augment_image(
+                os.path.join(SRC_IMG, f),
+                os.path.join(BASE_DIR, "train", "images"),
+                base_name
+            )
+
+            # duplicate label (SAFE)
+            shutil.copy(
+                os.path.join(SRC_LBL, base_name + ".txt"),
+                os.path.join(BASE_DIR, "train", "labels", base_name + "_bright.txt")
+            )
+
+print("✅ Dataset split + safe augmentation done")
+
+# ======================
+# AUTO CREATE data.yaml
+# ======================
+data_yaml_path = os.path.join(BASE_DIR, "data.yaml")
+
+with open(data_yaml_path, "w") as f:
+    f.write(f"""train: {BASE_DIR}/train/images
+val: {BASE_DIR}/val/images
+test: {BASE_DIR}/test/images
 
 nc: {len(class_names)}
-
 names:
-"""
-for i, name in enumerate(class_names):
-    yaml_content += f"  {i}: {name}\n"
+""")
+    for name in class_names:
+        f.write(f"  - {name}\n")
 
-with open(yaml_path, "w") as f:
-    f.write(yaml_content.strip())
-
-# ============================
-# DONE
-# ============================
-if os.path.exists(yaml_path):
-    print(f"\n✅ data.yaml created successfully at:\n{yaml_path}")
-else:
-    print("\n❌ data.yaml NOT found!")
-
-print("\n✅ Dataset split completed!")
-print(f"Total images : {total}")
-print(f"Train        : {len(train_images)}")
-print(f"Validation   : {len(val_images)}")
-print(f"Test         : {len(test_images)}")
+print("✅ data.yaml created at:", data_yaml_path)
